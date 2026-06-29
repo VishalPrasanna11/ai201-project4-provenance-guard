@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Provenance Guard — Analytics Dashboard</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+        h1 { margin-bottom: 0.5rem; }
+        .subtitle { color: #666; margin-bottom: 2rem; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; }
+        .card { background: #fff; border-radius: 8px; padding: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .card h2 { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; color: #888; margin-bottom: 1rem; }
+        .metric { font-size: 2.5rem; font-weight: 700; color: #1a1a2e; }
+        .metric-label { font-size: 0.9rem; color: #666; margin-top: 0.25rem; }
+        .bar-row { display: flex; align-items: center; margin-bottom: 0.75rem; gap: 0.75rem; }
+        .bar-label { width: 120px; font-size: 0.9rem; }
+        .bar-track { flex: 1; background: #eee; border-radius: 4px; height: 24px; overflow: hidden; }
+        .bar-fill { height: 100%; border-radius: 4px; display: flex; align-items: center; padding-left: 8px; font-size: 0.75rem; color: #fff; font-weight: 600; }
+        .ai { background: #e74c3c; }
+        .uncertain { background: #f39c12; }
+        .human { background: #27ae60; }
+        .bar-count { width: 40px; text-align: right; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <h1>Provenance Guard Analytics</h1>
+    <p class="subtitle">Detection patterns and system health metrics</p>
+
+    <div class="grid">
+        <div class="card">
+            <h2>Detection Patterns</h2>
+            {% set total = stats.total_submissions or 1 %}
+            {% for attr, color in [('likely_ai', 'ai'), ('uncertain', 'uncertain'), ('likely_human', 'human')] %}
+            {% set count = stats.attribution_counts.get(attr, 0) %}
+            <div class="bar-row">
+                <span class="bar-label">{{ attr | replace('_', ' ') | title }}</span>
+                <div class="bar-track">
+                    <div class="bar-fill {{ color }}" style="width: {{ (count / total * 100) | round(1) }}%">
+                        {% if count > 0 %}{{ (count / total * 100) | round(0) | int }}%{% endif %}
+                    </div>
+                </div>
+                <span class="bar-count">{{ count }}</span>
+            </div>
+            {% endfor %}
+            <p class="metric-label" style="margin-top: 1rem;">{{ stats.total_submissions }} total submissions</p>
+        </div>
+
+        <div class="card">
+            <h2>Appeal Rate</h2>
+            <div class="metric">{{ stats.appeal_rate }}%</div>
+            <p class="metric-label">{{ stats.total_appeals }} appeals out of {{ stats.total_submissions }} submissions</p>
+        </div>
+
+        <div class="card">
+            <h2>Signal Disagreement Rate</h2>
+            <div class="metric">{{ stats.disagreement_rate }}%</div>
+            <p class="metric-label">Submissions where max signal − min signal &gt; 0.4</p>
+        </div>
+
+        <div class="card">
+            <h2>Verified Creators</h2>
+            <div class="metric">{{ stats.verified_creators }}</div>
+            <p class="metric-label">Creators with provenance certificate</p>
+        </div>
+    </div>
+</body>
+</html>

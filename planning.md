@@ -1,0 +1,260 @@
+# Provenance Guard — planning.md
+
+> Complete this document before writing any implementation code.
+> Update before starting any stretch features.
+
+---
+
+## Detection Signals
+
+### Signal 1: Groq LLM Classification (`signals/llm_signal.py`)
+
+**What it measures:** Semantic and stylistic coherence — formulaic phrasing, hedging language ("it is important to note", "furthermore"), uniform paragraph structure, and overall "AI polish."
+
+**Output:** `llm_score` — float 0.0–1.0 where 1.0 = highly likely AI-generated.
+
+**Why it differs between human and AI:** LLM-generated text tends toward balanced, generic prose with predictable transitions. Human writing is more idiosyncratic — tangents, uneven tone, personal asides.
+
+**Blind spot:** Polished human academic or professional writing can read as "AI-like" to an LLM classifier because both share formal structure and careful word choice.
+
+---
+
+### Signal 2: Stylometric Heuristics (`signals/stylometric.py`)
+
+**What it measures:** Statistical properties of the text:
+- Sentence-length coefficient of variation (AI tends toward uniform sentence lengths)
+- Type-token ratio — unique words / total words (AI tends toward lower vocabulary diversity)
+- Punctuation density deviation from typical human range
+
+**Output:** `stylometric_score` — float 0.0–1.0 where 1.0 = structural patterns consistent with AI.
+
+**Why it differs:** Human writers vary sentence length and vocabulary more naturally. AI output is statistically smoother.
+
+**Blind spot:** Intentionally minimalist prose, poetry with repetition, or deliberately uniform style (e.g., Hemingway-esque short sentences) can score as AI-like.
+
+---
+
+### Signal 3: Burstiness (`signals/burstiness.py`)
+
+**What it measures:** Variance in sentence lengths relative to the mean (burstiness = std_dev / mean). Low burstiness indicates uniform sentence structure typical of AI.
+
+**Output:** `burstiness_score` — float 0.0–1.0 where 1.0 = low burstiness (AI-like uniformity).
+
+**Why it differs:** Human writing "bursts" — short punchy sentences mixed with longer complex ones. AI tends to produce sentences of similar length.
+
+**Blind spot:** Deliberately rhythmic or repetitive human text (chants, lists, experimental poetry) may show low burstiness.
+
+---
+
+### Signal 4 (Metadata mode): Metadata Consistency (`signals/metadata_signal.py`)
+
+**What it measures:** Internal consistency of structured metadata — claimed word count vs. actual preview length, genre-appropriate vocabulary complexity.
+
+**Output:** `metadata_score` — float 0.0–1.0 where 1.0 = metadata claims are inconsistent or suspicious.
+
+**Why it differs:** Human creators typically provide accurate metadata; inflated claims or genre mismatches may indicate automated or deceptive submission.
+
+**Blind spot:** Honest mistakes in metadata entry (typos in word count) can trigger false flags.
+
+---
+
+### Ensemble Combination (`scoring.py`)
+
+**Text mode weights:**
+```
+confidence = 0.60 * llm_score + 0.28 * stylometric_score + 0.12 * burstiness_score
+```
+
+**Metadata mode weights:**
+```
+confidence = 0.40 * llm_score + 0.35 * stylometric_score + 0.25 * metadata_score
+```
+(Uses body_preview text for LLM and stylometric signals; metadata_score replaces burstiness.)
+
+**False-positive asymmetry:** If `stylometric_score < 0.35` AND `burstiness_score < 0.35` but `llm_score > 0.70`, cap confidence at 0.72 and force `uncertain` attribution. Polished human writing should not be auto-labeled AI without structural agreement.
+
+**Short-text guard:** If word count < 50, pull confidence toward 0.5 (multiply deviation from 0.5 by 0.6).
+
+**API failure:** If LLM unavailable, redistribute weights: stylometric 0.55, burstiness 0.45.
+
+---
+
+## Uncertainty Representation
+
+| Confidence range | Attribution | User-facing meaning |
+|------------------|-------------|---------------------|
+| `>= 0.75` | `likely_ai` | Strong AI patterns detected |
+| `0.40 – 0.74` | `uncertain` | Mixed or borderline signals |
+| `< 0.40` | `likely_human` | Strong human patterns detected |
+
+A score of **0.60** means the system is genuinely uncertain — signals partially agree but not strongly enough for a confident label. The uncertain transparency label is shown, not a binary AI/human flip at 0.5.
+
+**Calibration approach:** Raw signal scores are averaged with weights, then the disagreement cap and short-text guard adjust toward uncertainty. Thresholds were chosen so clearly different test inputs (formal AI boilerplate vs. casual human rant) produce scores in different bands.
+
+---
+
+## Transparency Label Design
+
+### High-confidence AI (`confidence >= 0.75`)
+
+> This piece shows strong patterns consistent with AI-generated writing. Our analysis is highly confident in this assessment. If you believe this is incorrect, you can submit an appeal.
+
+### Uncertain (`0.40 <= confidence < 0.75`)
+
+> We couldn't determine with confidence whether this was written by a person or generated by AI. The writing has mixed characteristics. Creators can appeal if they'd like a human review.
+
+### High-confidence human (`confidence < 0.40`)
+
+> This piece reads as likely human-written based on our analysis. No detection method is perfect — this is an assessment, not a guarantee.
+
+### Certificate badge (stretch — appended when creator is verified)
+
+> ✓ Verified Human Creator — this author completed an additional authenticity check.
+
+---
+
+## Appeals Workflow
+
+**Who can appeal:** Any creator who received a `content_id` from a prior `POST /submit` response.
+
+**Required input:** `POST /appeal` with JSON body:
+```json
+{
+  "content_id": "uuid-from-submit-response",
+  "creator_reasoning": "Free-text explanation of why the classification is wrong"
+}
+```
+
+**System actions on appeal:**
+1. Validate `content_id` exists in the `content` table
+2. Update `content.status` from `"classified"` to `"under_review"`
+3. Append structured audit log entry with `event_type: "appeal"`, original classification scores, `appeal_reasoning`, and timestamp
+4. Return confirmation JSON with updated status
+
+**What a human reviewer sees:** `GET /log` entries where `status` is `"under_review"` — includes original attribution, confidence, all signal scores, and the creator's appeal reasoning. No automated re-classification is performed.
+
+---
+
+## Anticipated Edge Cases
+
+1. **Formal academic human writing:** A literature review excerpt may score mid-high on LLM and stylometric signals due to polished, uniform structure. The disagreement cap prevents high-confidence AI labeling when structural signals disagree; result lands in `uncertain` band with appeal path available.
+
+2. **Heavily edited AI output:** Light human editing of AI-generated text may reduce LLM score while stylometrics remain high. Signals diverge → `uncertain` band by design rather than false human label.
+
+3. **Short submissions (< 50 words):** Stylometric and burstiness metrics are unreliable on very short text. Short-text guard pulls confidence toward 0.5 to avoid overconfident labels.
+
+4. **Inflated metadata word counts:** A creator claims 500 words but body_preview contains 80. Metadata signal flags inconsistency, increasing confidence score.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph submitFlow [Submission Flow]
+        Client -->|POST text metadata creator_id| Submit
+        Submit --> RateLimit
+        RateLimit --> Router{content_type}
+        Router -->|text| TextPipeline
+        Router -->|metadata| MetaPipeline
+        TextPipeline --> S1[Signal1_Groq_LLM]
+        TextPipeline --> S2[Signal2_Stylometrics]
+        TextPipeline --> S3[Signal3_Burstiness]
+        MetaPipeline --> S1
+        MetaPipeline --> S2
+        MetaPipeline --> S3M[Signal4_Metadata]
+        S1 --> Ensemble
+        S2 --> Ensemble
+        S3 --> Ensemble
+        S3M --> Ensemble
+        Ensemble --> Scorer[ConfidenceScorer]
+        Scorer --> LabelGen[LabelGenerator]
+        LabelGen --> CertCheck{verified_creator?}
+        CertCheck -->|yes| CertBadge[Append certificate badge]
+        CertCheck -->|no| Response
+        CertBadge --> Response
+        Scorer --> AuditLog[(SQLite audit_log)]
+        Scorer --> ContentStore[(SQLite content)]
+    end
+
+    subgraph appealFlow [Appeal Flow]
+        AppealClient -->|POST content_id reasoning| Appeal
+        Appeal --> ContentStore
+        Appeal --> AuditLog
+        Appeal --> AppealResponse
+    end
+```
+
+**Submission flow:** A creator sends text (or metadata) to `POST /submit`. Rate limiting runs first. The router selects the text or metadata pipeline. Three (or four in metadata mode) independent signals each produce a 0–1 score. The ensemble combiner produces a calibrated confidence score and attribution label. A transparency label is generated from the score band. Verified creators receive a certificate badge appended to the label. The decision is persisted to SQLite and returned as JSON.
+
+**Appeal flow:** A creator sends `content_id` and reasoning to `POST /appeal`. The system validates the ID, updates status to `under_review`, and appends an appeal record to the audit log alongside the original classification decision.
+
+---
+
+## AI Tool Plan
+
+### M3 — Submission endpoint + first signal
+
+**Spec sections to provide:** Detection Signals (Signal 1) + Architecture diagram
+
+**Ask AI to generate:**
+- Flask app skeleton with `POST /submit` route stub
+- `signals/llm_signal.py` — Groq API call returning structured JSON score
+- `db.py` — SQLite tables for content and audit_log
+- `GET /log` endpoint
+
+**Verify:**
+- `curl POST /submit` returns `content_id`, attribution, placeholder confidence
+- `GET /log` shows structured entry with `llm_score`
+- Test `llm_signal` standalone with 2–3 text samples before wiring
+
+### M4 — Second signal + confidence scoring
+
+**Spec sections to provide:** Detection Signals (all three) + Uncertainty Representation + Architecture diagram
+
+**Ask AI to generate:**
+- `signals/stylometric.py` and `signals/burstiness.py`
+- `scoring.py` — weighted ensemble, disagreement cap, short-text guard
+
+**Verify:**
+- Run 4 spec test inputs; clearly AI scores >= 0.75, clearly human < 0.40
+- Borderline cases land in 0.40–0.74
+- Audit log records all individual signal scores
+
+### M5 — Production layer
+
+**Spec sections to provide:** Transparency Label Design + Appeals Workflow + Architecture diagram
+
+**Ask AI to generate:**
+- `labels.py` — three label variants matching exact text above
+- `POST /appeal` endpoint
+- Flask-Limiter on `/submit` (10/min, 100/day)
+
+**Verify:**
+- All three label variants reachable with different test inputs
+- Appeal updates status to `under_review` and appears in log
+- Rate limit: 12 rapid requests → 10×200, 2×429
+
+---
+
+## Stretch Features (planned before implementation)
+
+### Ensemble Detection (3+ signals)
+Three text signals with documented weights (50/30/20). Metadata mode adds a fourth signal. Disagreement cap documented above.
+
+### Provenance Certificate
+- `POST /verify` — creator submits personal writing sample; if confidence < 0.35, mark as verified in `verified_creators` table
+- `GET /verify/status?creator_id=...` — check verification
+- Verified creators get certificate badge appended to label on `/submit`
+- Production note: real deployment would add human review; here we simulate with pipeline threshold
+
+### Analytics Dashboard
+- `GET /dashboard` — HTML page showing:
+  1. Detection pattern breakdown (likely_ai / uncertain / likely_human counts)
+  2. Appeal rate (appeals / total submissions)
+  3. Signal disagreement rate (% where max signal − min signal > 0.4)
+
+### Multi-Modal Support
+- `content_type: "metadata"` on `/submit` with `metadata` object (title, genre, claimed_word_count, body_preview)
+- Runs LLM + stylometric on body_preview + metadata consistency signal
+- Documented as second content type alongside text
